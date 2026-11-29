@@ -1,0 +1,357 @@
+//@version=6
+// Swing Breakout Strategy. Use on a DAILY chart of an NSE stock.
+// Same rules as swing.py, so the Strategy Tester lines up with the Python backtest.
+//
+// BREAKOUT system (default)
+//   BUY at the next open when all are true at the close:
+//     1. Uptrend: close above the 50 and 200 DMA, and 50 DMA above 200 DMA
+//     2. Close above 100, and 1-month average volume x price above 5 crore
+//     3. Volume above 1.5x its 1-month average
+//     4. The day closes above the nearest resistance (the lowest swing high above the
+//        previous close, or the 52w high when there is none)
+//     5. Nifty 50 closed above its 200 DMA
+//   Optional, off by default: only buy while Supertrend is up
+//   SELL
+//     T1 = buy + 3 ATR, or a fixed % above the buy price if that input is set. Book 50% there.
+//     After T1: sell the rest when a day closes below the higher of the buy price and
+//     3 ATR below the highest close since the buy.
+//
+// SCREENER system (the first version)
+//   BUY: your screener passed today or in the last 2 days, and Nifty 50 closed above its 200 DMA.
+//   SELL: T1 as above. After T1: sell the rest when a day closes below the buy price or Supertrend turns down.
+//
+// Both systems, before T1: Hold mode sells on a close below the 200 DMA, Stop mode on a close below buy - 2 ATR.
+// Market cap has no history here; keep that filter in your screener.
+strategy("Swing Breakout Strategy", shorttitle = "Swing BO", overlay = true,
+     initial_capital = 1000000, default_qty_type = strategy.percent_of_equity, default_qty_value = 100,
+     commission_type = strategy.commission.percent, commission_value = 0.15,
+     pyramiding = 0, margin_long = 0, margin_short = 0, max_lines_count = 100)
+
+// ───────── Inputs ─────────
+g0 = "0. System"
+system = input.string("Breakout", "System", options = ["Breakout", "Screener"], group = g0,
+     tooltip = "Breakout: close above resistance on volume, trail exit. Screener: the first version, your screener with a Supertrend exit.")
+isBreakout = system == "Breakout"
+
+g1 = "1. Stock filters (both systems)"
+minPrice    = input.float(100, "Price above", group = g1)
+dmaFastLen  = input.int(50, "DMA fast", group = g1)
+dmaSlowLen  = input.int(200, "DMA slow", group = g1)
+volAvgLen   = input.int(21, "Volume average length (1 month)", group = g1)
+volMult     = input.float(1.5, "Volume above average x", group = g1)
+minTurnover = input.float(50000000, "Average volume x price above", group = g1)
+
+g2 = "2. Breakout system"
+pivotLen       = input.int(5, "Swing strength (bars on each side)", minval = 1, group = g2)
+pivotKeep      = input.int(20, "Swing levels kept per side", minval = 1, group = g2)
+stFilter       = input.bool(false, "Only buy while Supertrend is up", group = g2)
+breakoutWindow = input.int(1, "Breakout valid for (days)", minval = 1, group = g2)
+trailAtr       = input.float(3.0, "After T1, sell on a close this far below the highest close (x ATR)", step = 0.5, group = g2)
+trailFloor     = input.bool(true, "After T1, also sell on a close below the buy price", group = g2)
+
+g3 = "3. Screener system"
+rsiLen      = input.int(14, "RSI length", group = g3)
+rsiAbove    = input.float(60, "RSI above", group = g3)
+rsiAtMost   = input.float(65, "RSI at most", group = g3)
+maxDownPct  = input.float(15, "Down from 52w high below %", group = g3)
+setupWindow = input.int(3, "Screener hit valid for (days)", minval = 1, group = g3)
+
+g4 = "4. Buy rules (both systems)"
+useMarket   = input.bool(true, "Only buy when index is above its DMA", group = g4)
+mktSymbol   = input.symbol("NSE:NIFTY", "Index", group = g4)
+mktLen      = input.int(200, "Index DMA", group = g4)
+minScore    = input.int(0, "Confirmations needed (0 = off)", minval = 0, maxval = 5, group = g4)
+emaLen      = input.int(20, "EMA for stretch check", group = g4)
+macdFast    = input.int(12, "MACD fast", group = g4)
+macdSlow    = input.int(26, "MACD slow", group = g4)
+macdSigLen  = input.int(9, "MACD signal", group = g4)
+adxLen      = input.int(14, "ADX length", group = g4)
+adxMin      = input.float(20, "ADX at least", group = g4)
+maxExtAtr   = input.float(3.0, "Max distance above EMA (x ATR)", group = g4)
+minRoomAtr  = input.float(2.0, "Min room below 52w high (x ATR)", group = g4)
+
+g5 = "5. Exit (both systems)"
+exitMode = input.string("Hold", "Before T1, sell when", options = ["Hold", "Stop"], group = g5,
+     tooltip = "Hold: a day closes below the trend DMA. Stop: a day closes below buy - Stop x ATR.")
+atrLen   = input.int(14, "ATR length", group = g5)
+stopAtr  = input.float(2.0, "Stop distance (x ATR)", group = g5)
+t1Atr    = input.float(3.0, "T1 distance (x ATR)", step = 0.5, group = g5)
+t1FixPct = input.float(0, "T1 as fixed % above buy (0 = use ATR)", minval = 0, step = 0.5, group = g5)
+t1Pct    = input.float(50, "Book % at T1", minval = 1, maxval = 100, group = g5)
+trendLen = input.int(200, "Trend DMA (Hold mode)", group = g5)
+stAtrLen = input.int(10, "Supertrend ATR length", group = g5)
+stFactor = input.float(3.0, "Supertrend factor", step = 0.1, group = g5)
+
+g6 = "6. Backtest and display"
+startDate = input.time(timestamp("01 Jan 2016 00:00 +0530"), "Backtest from", group = g6)
+srCount   = input.int(3, "S/R lines per side", group = g6)
+showTable = input.bool(true, "Show info table", group = g6)
+
+g7 = "7. My holding (optional)"
+myBuy  = input.float(0, "My buy price (0 = none)", group = g7)
+myDate = input.time(timestamp("01 Jan 2026 00:00 +0530"), "My buy date", group = g7)
+myQty  = input.int(0, "My quantity (optional)", minval = 0, group = g7)
+
+fmt(float v) => na(v) ? "-" : str.tostring(v, format.mintick)
+t1Of(float px, float a) => t1FixPct > 0 ? px * (1 + t1FixPct / 100) : px + t1Atr * a
+
+// ───────── Indicators ─────────
+dmaFast  = ta.sma(close, dmaFastLen)
+dmaSlow  = ta.sma(close, dmaSlowLen)
+trendDma = ta.sma(close, trendLen)
+rsi      = ta.rsi(close, rsiLen)
+volAvg   = ta.sma(volume, volAvgLen)
+high52   = ta.highest(high, 252)
+emaLine  = ta.ema(close, emaLen)
+atr      = ta.atr(atrLen)
+[stLine, stDir] = ta.supertrend(stFactor, stAtrLen)
+stBull = stDir < 0
+[macdLine, macdSignal, macdHist] = ta.macd(close, macdFast, macdSlow, macdSigLen)
+[diPlus, diMinus, adx] = ta.dmi(adxLen, adxLen)
+mktAbove = request.security(mktSymbol, "D", close > ta.sma(close, mktLen))
+
+// ───────── Support / resistance (swing points) ─────────
+// A swing point is confirmed pivotLen bars after it forms, so nothing here uses future candles.
+ph = ta.pivothigh(high, pivotLen, pivotLen)
+pl = ta.pivotlow(low, pivotLen, pivotLen)
+var array<float> phVals   = array.new<float>()
+var array<float> plVals   = array.new<float>()
+var array<line>  resLines = array.new<line>()
+var array<line>  supLines = array.new<line>()
+if not na(ph)
+    phVals.push(ph)
+    if phVals.size() > pivotKeep
+        phVals.shift()
+    resLines.push(line.new(bar_index - pivotLen, ph, bar_index, ph, extend = extend.right, color = color.new(color.red, 40), style = line.style_dashed))
+    if resLines.size() > srCount
+        line.delete(resLines.shift())
+if not na(pl)
+    plVals.push(pl)
+    if plVals.size() > pivotKeep
+        plVals.shift()
+    supLines.push(line.new(bar_index - pivotLen, pl, bar_index, pl, extend = extend.right, color = color.new(color.green, 40), style = line.style_dashed))
+    if supLines.size() > srCount
+        line.delete(supLines.shift())
+
+// Nearest resistance above and support below today's close.
+float nearRes = na
+float nearSup = na
+for v in phVals
+    if v > close and (na(nearRes) or v < nearRes)
+        nearRes := v
+for v in plVals
+    if v < close and (na(nearSup) or v > nearSup)
+        nearSup := v
+if na(nearRes) and high52 > close
+    nearRes := high52
+
+// ───────── Buy signal ─────────
+upTrend = close > dmaFast and close > dmaSlow and dmaFast > dmaSlow
+liquid  = close > minPrice and volAvg * close > minTurnover
+volOk   = volume > volAvg * volMult
+
+brokeLvl   = nearRes[1]            // yesterday's nearest resistance: the level today has to close above
+breakout   = close > brokeLvl
+breakoutOk = upTrend and liquid and volOk and breakout and (not stFilter or stBull)
+
+downPct    = (high52 - close) / high52 * 100
+screenerOk = upTrend and liquid and volOk and rsi > rsiAbove and rsi <= rsiAtMost and downPct < maxDownPct
+
+signalOk = isBreakout ? breakoutOk : screenerOk
+setup    = ta.barssince(signalOk) < (isBreakout ? breakoutWindow : setupWindow)
+marketOk = not useMarket or mktAbove
+
+prevHigh52 = high52[1]
+cMacd   = macdLine > macdSignal
+cAdx    = adx >= adxMin and diPlus > diMinus
+cCandle = close - low >= 0.5 * (high - low)
+cExt    = close - emaLine <= maxExtAtr * atr
+cRoom   = close >= prevHigh52 or prevHigh52 - close >= minRoomAtr * atr
+score   = (cMacd ? 1 : 0) + (cAdx ? 1 : 0) + (cCandle ? 1 : 0) + (cExt ? 1 : 0) + (cRoom ? 1 : 0)
+buySignal = setup and marketOk and score >= minScore
+
+// ───────── Strategy (backtest) ─────────
+var float sigAtr    = na
+var float entryPx   = na
+var float stopPx    = na
+var float t1Px      = na
+var float entryQty  = na
+var float highClose = na
+var bool  t1Done    = false
+
+// A new position filled at today's open: set its levels from the fill price.
+if strategy.position_size > 0 and nz(strategy.position_size[1]) == 0
+    entryPx   := strategy.position_avg_price
+    stopPx    := entryPx - stopAtr * sigAtr
+    t1Px      := t1Of(entryPx, sigAtr)
+    entryQty  := strategy.position_size
+    highClose := close
+    t1Done    := false
+
+string trailText  = "Closed " + str.tostring(trailAtr) + " ATR below the highest close"
+string exitReason = ""
+if strategy.position_size > 0
+    highClose := math.max(highClose, close)
+    if strategy.position_size < entryQty
+        t1Done := true
+    if t1Done
+        if isBreakout
+            exitReason := trailFloor and close < entryPx ? "Closed below buy price after T1" : close < highClose - trailAtr * atr ? trailText : ""
+        else
+            exitReason := close < entryPx ? "Closed below buy price after T1" : not stBull ? "Supertrend turned down" : ""
+    else if exitMode == "Stop"
+        exitReason := close < stopPx ? "Stop-loss" : ""
+    else
+        exitReason := close < trendDma ? "Closed below trend DMA" : ""
+    if exitReason != ""
+        strategy.close("Long", comment = exitReason)
+    else if not t1Done
+        strategy.exit("T1", from_entry = "Long", qty_percent = t1Pct, limit = t1Px, comment = "T1")
+
+if buySignal and time >= startDate and strategy.position_size == 0
+    strategy.entry("Long", strategy.long)
+    sigAtr := atr
+
+// ───────── My holding (plan for a stock you already own) ─────────
+var bool   myOn        = false
+var bool   myT1        = false
+var float  myT1Px      = na
+var float  myStop      = na
+var float  myHigh      = na
+var float  myAtr       = na
+var int    myT1Time    = na
+var string myFirstExit = ""
+var bool   myHit1      = false
+var bool   myHit2      = false
+bool myT1Now   = false
+bool myHit1Now = false
+bool myHit2Now = false
+if myBuy > 0 and time >= myDate
+    if not myOn
+        myOn   := true
+        myAtr  := nz(atr[1], atr)
+        myT1Px := t1Of(myBuy, myAtr)
+        myStop := myBuy - stopAtr * nz(atr[1], atr)
+        myHigh := close
+    else
+        // like Python, a target counts from the day after the buy
+        if not myHit1 and high >= myBuy + myAtr
+            myHit1    := true
+            myHit1Now := true
+        if not myHit2 and high >= myBuy + 2 * myAtr
+            myHit2    := true
+            myHit2Now := true
+        if not myT1 and high >= myT1Px
+            myT1     := true
+            myT1Time := time
+            myT1Now  := true
+    myHigh := math.max(myHigh, close)
+
+float myTrail = trailFloor ? math.max(myBuy, myHigh - trailAtr * atr) : myHigh - trailAtr * atr
+string myExitNow = ""
+if myOn
+    if myT1
+        if isBreakout
+            myExitNow := trailFloor and close < myBuy ? "closed below buy price after T1" :
+                 close < myHigh - trailAtr * atr ? "closed " + str.tostring(trailAtr) + " ATR below the highest close" : ""
+        else
+            myExitNow := close < myBuy ? "closed below buy price after T1" : not stBull ? "Supertrend turned down" : ""
+    else if exitMode == "Stop"
+        myExitNow := close < myStop ? "stop-loss hit" : ""
+    else
+        myExitNow := close < trendDma ? "closed below trend DMA" : ""
+    if myExitNow != "" and myFirstExit == "" and not barstate.islast
+        myFirstExit := myExitNow + " on " + str.format_time(time, "dd MMM yyyy", syminfo.timezone)
+
+// ───────── Plots ─────────
+inPos = strategy.position_size > 0
+plot(dmaFast, "50 DMA", color = color.orange)
+plot(dmaSlow, "200 DMA", color = color.purple, linewidth = 2)
+plot(stBull ? stLine : na, "Supertrend up", color = color.green, style = plot.style_linebr)
+plot(stBull ? na : stLine, "Supertrend down", color = color.red, style = plot.style_linebr)
+plot(inPos and not t1Done ? t1Px : na, "T1", color = color.teal, linewidth = 2, style = plot.style_linebr)
+plot(inPos and not t1Done and exitMode == "Stop" ? stopPx : na, "Stop", color = color.red, linewidth = 2, style = plot.style_linebr)
+plot(inPos and t1Done and isBreakout ? (trailFloor ? math.max(entryPx, highClose - trailAtr * atr) : highClose - trailAtr * atr) : na,
+     "Sell below after T1", color = color.blue, linewidth = 2, style = plot.style_linebr)
+plotshape(buySignal and not buySignal[1], title = "BUY", style = shape.labelup, location = location.belowbar,
+     color = color.green, text = "BUY", textcolor = color.white, size = size.tiny)
+plotshape(setup and not marketOk and not setup[1], title = "Signal, index weak", style = shape.circle,
+     location = location.belowbar, color = color.gray, size = size.tiny)
+
+// Your own targets, from "My buy price" and "My buy date". Each line runs from the buy day until
+// that level is hit: +1 and +2 ATR thin pink, T1 thick pink. A label marks the day each is hit.
+myTargetColor = color.new(color.fuchsia, 40)
+plot(myOn and (not myHit1 or myHit1Now) ? myBuy + myAtr : na, "My +1 ATR", color = myTargetColor, style = plot.style_linebr)
+plot(myOn and (not myHit2 or myHit2Now) ? myBuy + 2 * myAtr : na, "My +2 ATR", color = myTargetColor, style = plot.style_linebr)
+plot(myOn and (not myT1 or myT1Now) ? myT1Px : na, "My T1", color = color.fuchsia, linewidth = 2, style = plot.style_linebr)
+if myHit1Now or myHit2Now or myT1Now
+    string hitTxt = myHit1Now ? "+1 ATR" : ""
+    if myHit2Now
+        hitTxt += (hitTxt == "" ? "" : ", ") + "+2 ATR"
+    if myT1Now
+        hitTxt += (hitTxt == "" ? "" : ", ") + "My T1"
+    label.new(bar_index, high, hitTxt, yloc = yloc.abovebar, style = label.style_label_down,
+         color = color.fuchsia, textcolor = color.white, size = size.tiny)
+
+myTag(float y, string name, color c) =>
+    label.new(bar_index, y, name + " " + fmt(y), style = label.style_label_left, color = c, textcolor = color.white, size = size.small)
+var label myTag1  = na
+var label myTag2  = na
+var label myT1Tag = na
+if barstate.islast
+    label.delete(myTag1)
+    label.delete(myTag2)
+    label.delete(myT1Tag)
+    if myOn and not myHit1
+        myTag1 := myTag(myBuy + myAtr, "My +1 ATR", myTargetColor)
+    if myOn and not myHit2
+        myTag2 := myTag(myBuy + 2 * myAtr, "My +2 ATR", myTargetColor)
+    if myOn and not myT1
+        myT1Tag := myTag(myT1Px, "My T1", color.fuchsia)
+
+// ───────── Info table ─────────
+var table info = table.new(position.top_right, 2, 16, bgcolor = color.new(color.black, 20), border_width = 1, border_color = color.new(color.gray, 70))
+setRow(int r, string k, string v, color c) =>
+    table.cell(info, 0, r, k, text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+    table.cell(info, 1, r, v, text_color = c, text_size = size.small, text_halign = text.align_left)
+
+if showTable and barstate.islast
+    string signal = buySignal ? "BUY" : setup and not marketOk ? "WAIT (index weak)" : setup ? "WATCH" : "No signal"
+    color sigColor = buySignal ? color.lime : setup ? color.yellow : color.gray
+    string restRule = isBreakout ? "trail " + str.tostring(trailAtr) + " ATR" + (trailFloor ? ", not below buy" : "") : "Supertrend"
+    setRow(0, "Signal (" + system + ")", signal, sigColor)
+    setRow(1, "Index above DMA", mktAbove ? "Yes" : "No", mktAbove ? color.lime : color.red)
+    setRow(2, "Supertrend", (stBull ? "Up " : "Down ") + fmt(stLine), stBull ? color.lime : color.red)
+    setRow(3, "RSI / ADX / ATR", str.tostring(rsi, "0.0") + " / " + str.tostring(adx, "0.0") + " / " + fmt(atr) + " (" + str.tostring(atr / close * 100, "0.0") + "%)", color.white)
+    setRow(4, "Volume x avg", str.tostring(volume / volAvg, "0.00"), volOk ? color.lime : color.white)
+    setRow(5, "Closed above resistance", breakout ? "Yes, above " + fmt(brokeLvl) : "No", breakout ? color.lime : color.white)
+    setRow(6, "Score", str.tostring(score) + "/5", color.white)
+    setRow(7, "Support", fmt(nearSup), color.lime)
+    setRow(8, "Resistance", fmt(nearRes), color.red)
+    setRow(9, "If bought now: +1 / +2 / +3 ATR", fmt(close + atr) + " / " + fmt(close + 2 * atr) + " / " + fmt(close + 3 * atr) +
+         " (T1 " + fmt(t1Of(close, atr)) + ", then " + restRule + ")", color.white)
+    setRow(10, "If bought now: exit below", exitMode == "Stop" ? fmt(close - stopAtr * atr) : fmt(trendDma), color.white)
+    if myOn
+        pnl = (close / myBuy - 1) * 100
+        bookTxt = myQty > 0 ? " (" + str.tostring(math.floor(myQty * t1Pct / 100)) + " sh)" : ""
+        string plan = myExitNow != "" ? "SELL at next open: " + myExitNow :
+             myT1 ? "T1 hit " + str.format_time(myT1Time, "dd MMM", syminfo.timezone) + ". Book " + str.tostring(t1Pct) + "%" + bookTxt + " if not done" : "HOLD"
+        string levels = myT1 ? "Sell rest below " + fmt(isBreakout ? myTrail : math.max(myBuy, stLine)) :
+             "T1 " + fmt(myT1Px) + bookTxt + ", exit below " + (exitMode == "Stop" ? fmt(myStop) : fmt(trendDma))
+        setRow(11, "My buy", fmt(myBuy) + " (" + (pnl >= 0 ? "+" : "") + str.tostring(pnl, "0.0") + "%)", pnl >= 0 ? color.lime : color.red)
+        setRow(12, "Plan", plan, myExitNow != "" ? color.red : color.yellow)
+        setRow(13, "Levels", levels, color.white)
+        if myFirstExit != "" and myExitNow == ""
+            setRow(14, "Note", "Earlier exit signal: " + myFirstExit + ", since recovered", color.silver)
+        setRow(15, "My +1 / +2 / +3 ATR", fmt(myBuy + myAtr) + " / " + fmt(myBuy + 2 * myAtr) + " / " + fmt(myBuy + 3 * myAtr) +
+             " (ATR " + fmt(myAtr) + " at buy)", color.white)
+
+// ───────── Alerts: create an alert on this strategy and pick "alert() function calls only" ─────────
+if buySignal and not buySignal[1]
+    alert(syminfo.ticker + ": BUY signal. Close " + fmt(close) + ", T1 " + fmt(t1Of(close, atr)), alert.freq_once_per_bar_close)
+if exitReason != ""
+    alert(syminfo.ticker + ": system exit, " + exitReason, alert.freq_once_per_bar_close)
+if myT1Now
+    alert(syminfo.ticker + ": your holding reached T1 " + fmt(myT1Px) + ". Book " + str.tostring(t1Pct) + "%.", alert.freq_once_per_bar_close)
+if myExitNow != ""
+    alert(syminfo.ticker + ": SELL your holding at the next open, " + myExitNow, alert.freq_once_per_bar_close)

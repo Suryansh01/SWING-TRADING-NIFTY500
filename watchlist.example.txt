@@ -1,0 +1,4 @@
+# One NSE symbol per line. Add .BO for BSE.
+INOXINDIA
+MCX
+SEDEMAC 

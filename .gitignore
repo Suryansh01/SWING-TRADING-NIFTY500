@@ -1,0 +1,6 @@
+.venv/
+.venv.broken/
+data_cache/
+__pycache__/
+holdings.csv
+*.out.csv
